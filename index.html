@@ -4808,6 +4808,7 @@ mapboxgl.accessToken = 'pk.eyJ1IjoiZGFmdGxhbWIiLCJhIjoiY2txeDN6ano5MGlybTJxbnZrN
     out.height = Math.max(1, Math.round(g.h));
     var ctx = out.getContext('2d');
     ctx.drawImage(base, -g.x, -g.y);
+    out.mapAttributionRect = { x: g.map.x - g.x, y: g.map.y - g.y, w: g.map.w, h: g.map.h };
     return out;
   }
 
@@ -4848,9 +4849,111 @@ mapboxgl.accessToken = 'pk.eyJ1IjoiZGFmdGxhbWIiLCJhIjoiY2txeDN6ano5MGlybTJxbnZrN
     });
   }
 
-  async function buildHiResFramedExportCanvas(scale) {
+  // Mapbox GL JS supplies the logo as HTML, outside getCanvas(). Keep that
+  // mark and the credits for the active tilesets on standalone PNGs too.
+  var exportMapboxLogo;
+  function loadExportMapboxLogo() {
+    if (!exportMapboxLogo) {
+      exportMapboxLogo = new Promise(function(resolve, reject) {
+        var img = new Image();
+        img.onload = function() { resolve(img); };
+        img.onerror = function() { reject(new Error('Could not load map attribution')); };
+        img.src = 'assets/mapbox-logo.svg';
+      }).catch(function(error) {
+        exportMapboxLogo = null;
+        throw error;
+      });
+    }
+    return exportMapboxLogo;
+  }
+
+  function getExportAttribution(sourceMap) {
+    var zoom = sourceMap.getZoom();
+    var active = new Set((sourceMap.getStyle().layers || []).filter(function(layer) {
+      return layer.source && (!layer.layout || layer.layout.visibility !== 'none')
+        && (layer.minzoom == null || zoom >= layer.minzoom)
+        && (layer.maxzoom == null || zoom < layer.maxzoom);
+    }).map(function(layer) { return layer.source; }));
+    var credits = [];
+    if (active.has('ofm')) credits.push('OpenFreeMap', '© OpenMapTiles');
+    // Mapbox Satellite TileJSON also credits Maxar and OpenStreetMap.
+    if (active.has('satellite') || active.has('mapbox')) credits.push('© Mapbox');
+    if (active.has('satellite')) credits.push('© Maxar');
+    if (active.has('ofm') || active.has('satellite') || active.has('mapbox')) {
+      credits.push('© OpenStreetMap contributors', 'openstreetmap.org/copyright');
+    }
+    if (active.has('satellite') || active.has('mapbox')) credits.push('mapbox.com/about/maps');
+    return credits;
+  }
+
+  function drawExportAttribution(canvas, logo, credits) {
+    var ctx = canvas.getContext('2d');
+    var w = canvas.width, h = canvas.height;
+    var rect = { x: 0, y: 0, w: w, h: h };
+    var placeAtTop = false;
+    if (frameStyle === 'ticket') {
+      // Match the map window in the already-cropped ticket, not its notched edges.
+      rect = { x: w * (403.8 / 1334.2), y: h * (20.53 / 435.01),
+        w: h * (393.57 / 435.01), h: h * (393.57 / 435.01) };
+    } else if (frameStyle === 'postcard') {
+      rect = canvas.mapAttributionRect || rect;
+    } else if (frameStyle === 'polaroid') {
+      var side = Math.max(10, w * 0.04), top = Math.max(10, h * 0.04);
+      rect = { x: side, y: top, w: w - 2 * side, h: h - top - Math.max(48, h * 0.14) };
+    } else if (frameStyle === 'border') {
+      var border = Math.round((parseInt(document.getElementById('border-width').value, 10) || 16) * w / 400);
+      if (w > 2 * border + 90 && h > 2 * border + 40) {
+        rect = { x: border, y: border, w: w - 2 * border, h: h - 2 * border };
+      }
+    }
+    if (frameStyle !== 'ticket' && frameStyle !== 'postcard') {
+      placeAtTop = document.getElementById('coord-pos').value !== 'none';
+    }
+
+    var fs = Math.max(8, Math.round(Math.min(w, h) * 0.013));
+    var inset = Math.max(5, Math.round(Math.min(rect.w, rect.h) * 0.025));
+    var pad = Math.max(3, Math.round(fs * 0.44));
+    var maxTextW = Math.max(1, Math.min(rect.w - 2 * (inset + pad), Math.max(225, rect.w * 0.55)));
+    ctx.save();
+    ctx.font = '500 ' + fs + 'px Arial, sans-serif';
+    while (fs > 7 && credits.some(function(credit) { return ctx.measureText(credit).width > maxTextW; })) {
+      fs--;
+      ctx.font = '500 ' + fs + 'px Arial, sans-serif';
+    }
+    var rows = [];
+    credits.forEach(function(credit) {
+      var last = rows[rows.length - 1];
+      var candidate = last ? last + '  ·  ' + credit : credit;
+      if (last && ctx.measureText(candidate).width <= maxTextW) rows[rows.length - 1] = candidate;
+      else rows.push(credit);
+    });
+    var lineH = Math.ceil(fs * 1.3);
+    var logoW = Math.min(maxTextW, Math.max(44, fs * 4.8));
+    var logoH = logoW * logo.naturalHeight / logo.naturalWidth;
+    var gap = rows.length ? Math.ceil(fs * 0.18) : 0;
+    var contentW = rows.reduce(function(max, line) {
+      return Math.max(max, Math.min(maxTextW, ctx.measureText(line).width));
+    }, logoW);
+    var boxW = Math.ceil(contentW + pad * 2);
+    var boxH = Math.ceil(logoH + gap + lineH * rows.length + pad * 2);
+    var x = Math.round(rect.x + inset), y = Math.round(placeAtTop
+      ? rect.y + inset : rect.y + rect.h - inset - boxH);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+    ctx.fillRect(x, y, boxW, boxH);
+    ctx.drawImage(logo, x + pad, y + pad, logoW, logoH);
+    ctx.fillStyle = '#222';
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    rows.forEach(function(line, i) {
+      ctx.fillText(line, x + pad, y + pad + logoH + gap + i * lineH, maxTextW);
+    });
+    ctx.restore();
+    return canvas;
+  }
+
+  async function buildHiResFramedExportCanvas(scale, logo) {
     scale = Math.max(1, Math.min(scale || 1, 4));
-    if (scale <= 1) return buildFramedExportCanvas(1, map);
+    if (scale <= 1) return drawExportAttribution(buildFramedExportCanvas(1, map), logo, getExportAttribution(map));
 
     var areaRect = mapArea.getBoundingClientRect();
     var offscreen = document.createElement('div');
@@ -4872,7 +4975,7 @@ mapboxgl.accessToken = 'pk.eyJ1IjoiZGFmdGxhbWIiLCJhIjoiY2txeDN6ano5MGlybTJxbnZrN
       });
       await waitForSpecificMapIdle(hiMap);
       await new Promise(function(resolve){ requestAnimationFrame(function(){ requestAnimationFrame(resolve); }); });
-      return buildFramedExportCanvas(1, hiMap);
+      return drawExportAttribution(buildFramedExportCanvas(1, hiMap), logo, getExportAttribution(hiMap));
     } finally {
       if (hiMap) hiMap.remove();
       if (offscreen.parentNode) offscreen.parentNode.removeChild(offscreen);
@@ -4949,7 +5052,8 @@ mapboxgl.accessToken = 'pk.eyJ1IjoiZGFmdGxhbWIiLCJhIjoiY2txeDN6ano5MGlybTJxbnZrN
         try { await document.fonts.ready; } catch(e) {}
       }
       var scale = getExportScale();
-      var out = await buildHiResFramedExportCanvas(scale);
+      var logo = await loadExportMapboxLogo();
+      var out = await buildHiResFramedExportCanvas(scale, logo);
       var blob = await canvasToBlob(out, 'image/png');
       await maybeShowSupportPrompt(blob, 'mapit-export-'+scale+'x.png', 'image/png');
     } catch (err) {
